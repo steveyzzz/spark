@@ -303,7 +303,7 @@ class ResolveSessionCatalog(val catalogManager: CatalogManager)
     case describeFunction: DescribeFunction =>
       DescribeCommandHelper.rewriteDescribeFunction(describeFunction)
 
-    case d @ DropFunction(ResolvedIdentifier(FakeSystemCatalog, ident), _) =>
+    case d @ DropFunction(ResolvedIdentifier(FakeSystemCatalog, ident), _, _) =>
       // Builtin or temp function - throw appropriate error
       assert(ident.namespace().length == 1)
       val namespace = ident.namespace().head
@@ -319,10 +319,10 @@ class ResolveSessionCatalog(val catalogManager: CatalogManager)
           d)
       }
 
-    case DropFunction(ResolvedIdentifier(catalog, ident), ifExists) =>
+    case DropFunction(ResolvedIdentifier(catalog, ident), ifExists, isMacro) =>
       if (isSessionCatalog(catalog)) {
         val funcIdentifier = ident.asFunctionIdentifier.copy(catalog = Some(catalog.name))
-        DropFunctionCommand(funcIdentifier, ifExists, isTemp = false)
+        DropFunctionCommand(funcIdentifier, ifExists, isTemp = false, isMacro = isMacro)
       } else {
         throw QueryCompilationErrors.missingCatalogDropFunctionAbilityError(catalog)
       }
@@ -360,7 +360,7 @@ class ResolveSessionCatalog(val catalogManager: CatalogManager)
       throw QueryCompilationErrors.missingCatalogCreateFunctionAbilityError(catalog)
 
     case c @ CreateUserDefinedFunction(
-        CreateFunctionInSessionCatalog(ident), _, _, _, _, _, _, _, _, _, _, _, _) =>
+        CreateFunctionInSessionCatalog(ident), _, _, _, _, _, _, _, _, _, _, _, _, _) =>
       CreateUserDefinedFunctionCommand(
         FunctionIdentifier(ident.table, ident.database, ident.catalog),
         c.inputParamText,
@@ -375,10 +375,11 @@ class ResolveSessionCatalog(val catalogManager: CatalogManager)
         c.isTableFunc,
         isTemp = false,
         c.ignoreIfExists,
-        c.replace)
+        c.replace,
+        c.isMacro)
 
     case CreateUserDefinedFunction(
-        ResolvedIdentifier(catalog, _), _, _, _, _, _, _, _, _, _, _, _, _) =>
+        ResolvedIdentifier(catalog, _), _, _, _, _, _, _, _, _, _, _, _, _, _) =>
       throw QueryCompilationErrors.missingCatalogCreateFunctionAbilityError(catalog)
   }
 

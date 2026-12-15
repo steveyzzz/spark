@@ -17,10 +17,13 @@
 
 package org.apache.spark.sql.execution.command
 
+import scala.collection.mutable
+import scala.util.Try
+
 import org.apache.spark.SparkException
 import org.apache.spark.sql.{AnalysisException, Row, SparkSession}
 import org.apache.spark.sql.catalyst.FunctionIdentifier
-import org.apache.spark.sql.catalyst.analysis.{withPosition, AnalysisContext, Analyzer, FunctionResolution, SQLFunctionExpression, SQLFunctionNode, SQLScalarFunction, SQLTableFunction, UnresolvedAlias, UnresolvedAttribute, UnresolvedFunction, UnresolvedRelation, UnresolvedTableValuedFunction}
+import org.apache.spark.sql.catalyst.analysis.{withPosition, AnalysisContext, Analyzer, FunctionResolution, SQLFunctionExpression, SQLFunctionNode, SQLMacroBody, SQLScalarFunction, SQLTableFunction, UnresolvedAlias, UnresolvedAttribute, UnresolvedFunction, UnresolvedRelation, UnresolvedTableValuedFunction}
 import org.apache.spark.sql.catalyst.catalog.{SessionCatalog, SQLFunction, UserDefinedFunction, UserDefinedFunctionErrors}
 import org.apache.spark.sql.catalyst.catalog.UserDefinedFunction._
 import org.apache.spark.sql.catalyst.expressions.{Alias, Cast, Expression, Generator, LateralSubquery, Literal, ScalarSubquery, SubqueryExpression, UnresolvedJsonConstructor, WindowExpression}
@@ -51,6 +54,13 @@ import org.apache.spark.sql.types.{DataType, MetadataBuilder, StructField, Struc
  *    function_body:
  *      RETURN {expression | TABLE ( query )}
  * }}}
+ *
+ * With `isMacro`, the DDL command that creates a SQL macro, see `SQLMacros`:
+ * {{{
+ *    CREATE [OR REPLACE] [TEMPORARY] MACRO [IF NOT EXISTS] [db_name.]macro_name
+ *    ([param_name param_type [COMMENT param_comment], ...])
+ *    [RETURNS ret_type] [COMMENT macro_comment] RETURN {expression | query};
+ * }}}
  */
 case class CreateSQLFunctionCommand(
     name: FunctionIdentifier,
@@ -65,16 +75,31 @@ case class CreateSQLFunctionCommand(
     isTableFunc: Boolean,
     isTemp: Boolean,
     ignoreIfExists: Boolean,
-    replace: Boolean)
+    replace: Boolean,
+    isMacro: Boolean = false)
     extends CreateUserDefinedFunctionCommand {
 
   import SQLFunction._
+
+  // The string of a command that is not about a macro stays as it was before macros.
+  override protected def stringArgs: Iterator[Any] =
+    if (isMacro) super.stringArgs else super.stringArgs.toSeq.init.iterator
 
   override def run(sparkSession: SparkSession): Seq[Row] = {
     val parser = sparkSession.sessionState.sqlParser
     val analyzer = sparkSession.sessionState.analyzer
     val catalog = sparkSession.sessionState.catalog
     val conf = sparkSession.sessionState.conf
+
+    if (isMacro) {
+      if (!conf.getConf(SQLConf.SQL_MACROS_ENABLED)) {
+        throw QueryCompilationErrors.sqlMacroDisabledError(name.nameParts)
+      }
+      // The macro captures the setting, which the analysis of its body needs when it is called.
+      if (!conf.optionalReferencesEnabled) {
+        throw QueryCompilationErrors.sqlMacroRequiresOptionalReferencesError(name.nameParts)
+      }
+    }
 
     val inputParam = inputParamText.map(UserDefinedFunction.parseRoutineParam(_, parser, collation))
     val returnType = parseReturnTypeText(returnTypeText, isTableFunc, parser, collation)
@@ -98,7 +123,17 @@ case class CreateSQLFunctionCommand(
       isDeterministic,
       containsSQL,
       isTableFunc,
-      Map.empty)
+      Map.empty,
+      isMacro = isMacro)
+
+    // The body of a macro is analyzed as a call from a query that has none of the columns that
+    // the body reads from its caller: its caller references are NULL, so a macro that can be
+    // created can be called from any query.
+    val sqlMacroBody = Option.when(isMacro) {
+      SQLMacroBody(
+        path = Seq(name),
+        collectedCallerReferences = Some(mutable.LinkedHashMap.empty[String, String]))
+    }
 
     val newFunction = {
       val (expression, query) = function.getExpressionAndQuery(parser, isTableFunc)
@@ -184,7 +219,8 @@ case class CreateSQLFunctionCommand(
 
         // Check the function body can be analyzed correctly.
         val (analyzed, referredTempVarsUnderIdentifier, boundTempFunctions) =
-          analyzer.executeWithReferredTempObjects(plan, isPersistentSQLFunctionBody = !isTemp)
+          analyzer.executeWithReferredTempObjects(
+            plan, isPersistentSQLFunctionBody = !isTemp, sqlMacroBody = sqlMacroBody)
         val (resolved, resolvedReturnType) = analyzed match {
           case p @ Project(expr :: Nil, _) if expr.resolved =>
             (p, Left(resolveReturnType(expr.dataType, collation)))
@@ -345,6 +381,18 @@ case class CreateSQLFunctionCommand(
         errorClass = "USER_DEFINED_FUNCTIONS.CANNOT_REPLACE_NON_SQL_UDF_WITH_SQL_UDF",
         messageParameters = Map("name" -> s"$name")
       )
+    }
+    // A macro and a function share a namespace, but one does not replace the other: the queries
+    // that call the name would silently change what they read.
+    val isExistingMacro = isSQLMacro(info.getClassName)
+    if (isExistingMacro != isMacro) {
+      def kind(isMacro: Boolean): String = if (isMacro) "MACRO" else "FUNCTION"
+      throw QueryCompilationErrors.wrongCommandForObjectTypeError(
+        operation = s"CREATE OR REPLACE ${kind(isMacro)}",
+        requiredType = kind(isMacro),
+        objectName = QueryCompilationErrors.toSQLId(name.nameParts),
+        foundType = kind(isExistingMacro),
+        alternative = s"CREATE OR REPLACE ${kind(isExistingMacro)}")
     }
   }
 
@@ -527,6 +575,13 @@ case class CreateSQLFunctionCommand(
       functionIdentifierForLookup(catalog, nameParts).filter {
         case (ident, true) => catalog.lookupFunctionInfoByIdentifier(ident, tableFunction)
           .exists(info => isSQLFunction(info.getClassName))
+        // This check looks up an unqualified name in the current schema. A macro resolves it on
+        // the SQL path instead, also when it is called, and the analysis of its body detects a
+        // cycle between macros then, see `Analyzer.ResolveFunctions`. So a name of a macro body
+        // that this lookup does not find is left to the analysis.
+        case (ident, false) if isMacro =>
+          Try(catalog.lookupFunctionInfo(ident)).toOption
+            .exists(info => isSQLFunction(info.getClassName))
         case (ident, false) => isSQLFunction(catalog.lookupFunctionInfo(ident).getClassName)
       }
 
@@ -596,7 +651,7 @@ case class CreateSQLFunctionCommand(
         if (f.function.name == name) {
           throw UserDefinedFunctionErrors.cyclicFunctionReference(newPath.mkString(" -> "))
         }
-        val plan = catalog.makeSQLFunctionPlan(f.name, f.function, f.inputs)
+        val plan = catalog.makeSQLFunctionPlan(f.name, f.function, f.inputs, f.callerReferences)
         checkPlan(plan, newPath)
       }
     }
@@ -703,11 +758,18 @@ case class CreateSQLFunctionCommand(
         Map.empty[String, String]
       }
 
-    sqlConfigsToProps(conf, SQL_CONFIG_PREFIX) ++
+    // A macro resolves the names of its body in the context of the query that calls it, so it
+    // stores neither the current catalog and namespace nor the SQL path.
+    val resolutionContextProps = if (isMacro) {
+      Map.empty[String, String]
+    } else {
       catalogAndNamespaceToProps(
         manager.currentCatalog.name,
-        manager.currentNamespace.toIndexedSeq) ++
+        manager.currentNamespace.toIndexedSeq) ++ resolutionPathProps
+    }
+
+    sqlConfigsToProps(conf, SQL_CONFIG_PREFIX) ++
       referredTempNamesToProps(tempViews, tempFunctions, tempVars) ++
-      resolutionPathProps
+      resolutionContextProps
   }
 }

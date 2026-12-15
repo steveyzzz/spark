@@ -234,6 +234,20 @@ case class AnalysisContext(
     // on a label fails at CREATE FUNCTION. See `VariableResolution.resolveMultipartName` and
     // `ResolveOptionalReferences`.
     isPersistentSQLFunctionBody: Boolean = false,
+    // The state of the analysis of the body of a SQL macro, if the plan under analysis is such a
+    // body or the plan of a subquery in it. Unlike in the body of a SQL function, an unqualified
+    // optional reference (`x?`) that matches nothing in the body is not NULL: it reads the query
+    // that calls the macro, through an input of the call. See `SQLMacros`.
+    sqlMacroBody: Option[SQLMacroBody] = None,
+    // Whether the plan under analysis is the query of a persistent view that is read. Such a
+    // query resolves with what the view stored when it was created, so it cannot call a SQL
+    // macro, which resolves in the context of the query that calls it.
+    isPersistentViewBody: Boolean = false,
+    // The name of the statement under analysis if it modifies existing rows (UPDATE, DELETE, or
+    // MERGE), including while the analysis is in the body of a SQL macro that the statement
+    // calls. Such a statement rejects optional references when it is parsed, and so it rejects
+    // the ones that a SQL macro adds to it, see `SQLMacros.rowModifyingStatement`.
+    rowModifyingStatement: Option[String] = None,
 
     /**
      * This is a bridge state between this fixed-point [[Analyzer]] and a single-pass [[Resolver]].
@@ -303,7 +317,10 @@ object AnalysisContext {
 
   private def set(context: AnalysisContext): Unit = value.set(context)
 
-  def withAnalysisContext[A](viewDesc: CatalogTable)(f: => A): A = {
+  def withAnalysisContext[A](viewDesc: CatalogTable)(f: => A): A =
+    withAnalysisContext(viewDesc, isPersistentView = false)(f)
+
+  def withAnalysisContext[A](viewDesc: CatalogTable, isPersistentView: Boolean)(f: => A): A = {
     val originContext = value.get()
     val maxNestedViewDepth = if (originContext.maxNestedViewDepth == -1) {
       SQLConf.get.maxNestedViewDepth
@@ -329,19 +346,31 @@ object AnalysisContext {
       // variables in its own metadata, and a persisted one does not carry them at all, so in
       // neither case may they be attributed to the object whose creation is driving this analysis.
       referredTempVariableNamesUnderIdentifier = mutable.LinkedHashSet.empty,
-      collation = viewDesc.collation)
+      collation = viewDesc.collation,
+      isPersistentViewBody = isPersistentView)
     context.setSinglePassResolverBridgeState(originContext.getSinglePassResolverBridgeState)
     set(context)
     try withoutSuppliedObjects(f) finally { set(originContext) }
   }
 
-  def withAnalysisContext[A](function: SQLFunction)(f: => A): A = {
+  def withAnalysisContext[A](function: SQLFunction)(f: => A): A =
+    withAnalysisContext(function, sqlMacroBody = None)(f)
+
+  def withAnalysisContext[A](
+      function: SQLFunction,
+      sqlMacroBody: Option[SQLMacroBody])(f: => A): A = {
     val originContext = value.get()
     // Function body analysis should not inherit any caller-pinned path; use only function metadata.
+    // The body of a SQL macro is the opposite: it resolves the unqualified names of its tables and
+    // functions on the path of the query that calls it, and stores none.
     val context = originContext.copy(
-      resolutionPathEntries = function.functionStoredResolutionPath
-        .map(CatalogManager.deserializePathEntriesOrFail(
-          _, "SQL function", function.name.unquotedString)),
+      resolutionPathEntries = if (function.isMacro) {
+        originContext.resolutionPathEntries
+      } else {
+        function.functionStoredResolutionPath
+          .map(CatalogManager.deserializePathEntriesOrFail(
+            _, "SQL function", function.name.unquotedString))
+      },
       // Unlike `withAnalysisContext(viewDesc)`, do NOT reset this accumulator by default. A SQL
       // function has no IDENTIFIER-variable metadata of its own that is consulted on resolution, so
       // a variable its body reads through an IDENTIFIER clause is part of the enclosing object's
@@ -361,7 +390,17 @@ object AnalysisContext {
       isSQLFunctionBody = true,
       collation = function.collation,
       // A temporary SQL function has no database, see `SessionCatalog.registerUserDefinedFunction`.
-      isPersistentSQLFunctionBody = function.name.database.nonEmpty)
+      isPersistentSQLFunctionBody = function.name.database.nonEmpty,
+      // The body of a SQL macro reads the query that calls it only through its caller references,
+      // which are inputs of the call: its other names do not resolve against the query around a
+      // subquery that calls it, unlike those of a SQL function.
+      outerPlan = if (function.isMacro) None else originContext.outerPlan,
+      sqlMacroBody = sqlMacroBody,
+      isPersistentViewBody = false,
+      // The body of a SQL function is a statement of its own, like the query of a view. The body
+      // of a SQL macro is a part of the statement that calls it.
+      rowModifyingStatement =
+        if (function.isMacro) originContext.rowModifyingStatement else None)
     set(context)
     try withoutSuppliedObjects(f) finally { set(originContext) }
   }
@@ -431,6 +470,33 @@ object AnalysisContext {
     context.setSinglePassResolverBridgeState(originContext.getSinglePassResolverBridgeState)
     set(context)
     try f finally { set(originContext) }
+  }
+
+  /**
+   * Runs `f`, the analysis of the body of a SQL macro that is being created, with `sqlMacroBody`
+   * set, so that the body can call other macros, and so that it collects its caller references,
+   * which are NULL in this analysis: a macro that can be created can be called from a query
+   * that has none of the columns that it reads.
+   */
+  def withSQLMacroBody[A](sqlMacroBody: Option[SQLMacroBody])(f: => A): A = {
+    val originContext = value.get()
+    val context = originContext.copy(sqlMacroBody = sqlMacroBody)
+    context.setSinglePassResolverBridgeState(originContext.getSinglePassResolverBridgeState)
+    set(context)
+    try f finally { set(originContext) }
+  }
+
+  /** Runs `f`, the analysis of a statement, with `rowModifyingStatement` set to `statement`. */
+  def withRowModifyingStatement[A](statement: Option[String])(f: => A): A = {
+    if (statement.isEmpty) {
+      f
+    } else {
+      val originContext = value.get()
+      val context = originContext.copy(rowModifyingStatement = statement)
+      context.setSinglePassResolverBridgeState(originContext.getSinglePassResolverBridgeState)
+      set(context)
+      try f finally { set(originContext) }
+    }
   }
 
   /**
@@ -690,10 +756,12 @@ class Analyzer(
 
   override def execute(plan: LogicalPlan): LogicalPlan = {
     AnalysisContext.withNewAnalysisContext {
-      if (AnalysisContext.definesView(plan)) {
-        AnalysisContext.withViewDefinition(executeSameContext(plan))
-      } else {
-        executeSameContext(plan)
+      AnalysisContext.withRowModifyingStatement(SQLMacros.rowModifyingStatement(plan)) {
+        if (AnalysisContext.definesView(plan)) {
+          AnalysisContext.withViewDefinition(executeSameContext(plan))
+        } else {
+          executeSameContext(plan)
+        }
       }
     }
   }
@@ -780,17 +848,34 @@ class Analyzer(
    */
   def executeWithReferredTempObjects(
       plan: LogicalPlan,
-      isPersistentSQLFunctionBody: Boolean = false)
+      isPersistentSQLFunctionBody: Boolean = false,
+      sqlMacroBody: Option[SQLMacroBody] = None)
       : (LogicalPlan, Seq[Seq[String]], Seq[String]) = {
     AnalysisContext.withNewAnalysisContext {
       AnalysisContext.withSharingIdentifierVariablesWithNestedSQLFunctions(share = false) {
         AnalysisContext.withPersistentSQLFunctionBody(isPersistentSQLFunctionBody) {
-          val analyzed = executeSameContext(plan)
-          // Read the accumulators before the context is restored on exit.
-          val context = AnalysisContext.get
-          (analyzed, context.referredTempVariableNamesUnderIdentifier.toSeq,
-            context.boundTempFunctionNames.toSeq)
+          AnalysisContext.withSQLMacroBody(sqlMacroBody) {
+            val analyzed = executeSameContext(plan)
+            // Read the accumulators before the context is restored on exit.
+            val context = AnalysisContext.get
+            (analyzed, context.referredTempVariableNamesUnderIdentifier.toSeq,
+              context.boundTempFunctionNames.toSeq)
+          }
         }
+      }
+    }
+  }
+
+  /**
+   * Returns the caller references of the SQL macro `function`, i.e. the names that its body reads
+   * from the query that calls it, see [[SQLMacros]]. They depend on what the body finds on the
+   * current SQL path, like those of a call.
+   */
+  def sqlMacroCallerReferences(function: SQLFunction): Seq[String] = {
+    assert(function.isMacro)
+    AnalysisContext.withNewAnalysisContext {
+      AnalysisHelper.markInAnalyzer {
+        ResolveFunctions.collectCallerReferences(function)
       }
     }
   }
@@ -2742,7 +2827,7 @@ class Analyzer(
             } else if (!u.childrenResolved) {
               u
             } else {
-              functionResolution.resolveFunction(u)
+              liftSQLMacroCallerReferences(functionResolution.resolveFunction(u))
             }
 
           case j: UnresolvedJsonConstructor =>
@@ -2777,7 +2862,8 @@ class Analyzer(
             }
           }
 
-          case u: UnresolvedFunction => functionResolution.resolveFunction(u)
+          case u: UnresolvedFunction =>
+            liftSQLMacroCallerReferences(functionResolution.resolveFunction(u))
 
           case u: UnresolvedPolymorphicPythonUDTF => withPosition(u) {
             // Check if this is a call to a Python user-defined table function whose polymorphic
@@ -2799,6 +2885,134 @@ class Analyzer(
               newChildren, u.evalType, u.udfDeterministic, u.resultId, None, u.tableArguments)
           }
         }
+    }
+
+    /**
+     * Lifts the caller references of a SQL macro to `resolved` if it is a call of the macro, see
+     * [[SQLMacros]]: each caller reference of the body of the macro becomes an input of the call,
+     * after the arguments for the parameters. The input is the argument that the call passes
+     * under the name of the reference, if any. Otherwise it is the same optional reference,
+     * unresolved, which the rules of the calling query then resolve, or replace with NULL, like
+     * any other optional reference of that query.
+     */
+    private def liftSQLMacroCallerReferences(resolved: Expression): Expression = resolved match {
+      case call: SQLFunctionExpression if call.function.isMacro && !call.callerReferencesLifted =>
+        withPosition(call) {
+          liftCallerReferences(call)
+        }
+      case other => other
+    }
+
+    private def liftCallerReferences(call: SQLFunctionExpression): SQLFunctionExpression = {
+      val function = call.function
+      val context = AnalysisContext.get
+      val macroName = function.name.nameParts
+      if (!conf.getConf(SQLConf.SQL_MACROS_ENABLED)) {
+        throw QueryCompilationErrors.sqlMacroDisabledError(macroName)
+      }
+      // The caller references are optional references of the calling query, which
+      // `ResolveOptionalReferences` only resolves while they are enabled.
+      if (!conf.optionalReferencesEnabled) {
+        throw QueryCompilationErrors.sqlMacroRequiresOptionalReferencesError(macroName)
+      }
+      // A persistent view or SQL function resolves with what it stored when it was created. A
+      // macro resolves in the context of the query that calls it, so its meaning there would
+      // change with the session that reads the view or calls the function.
+      if (context.isPersistentViewBody) {
+        throw QueryCompilationErrors.sqlMacroInPersistentObjectError(macroName, "VIEW")
+      }
+      if (context.isPersistentSQLFunctionBody && context.sqlMacroBody.isEmpty) {
+        throw QueryCompilationErrors.sqlMacroInPersistentObjectError(macroName, "FUNCTION")
+      }
+      // Macros bind the functions of their bodies when they are called, so a cycle between
+      // macros can appear after they were created.
+      val path = context.sqlMacroBody.map(_.path).getOrElse(Nil)
+      if (path.contains(function.name)) {
+        throw UserDefinedFunctionErrors.cyclicFunctionReference(
+          (path :+ function.name).mkString(" -> "))
+      }
+
+      val (arguments, callerArguments) =
+        call.inputs.splitAt(call.inputs.length - call.callerReferences.length)
+      val references = collectCallerReferences(
+        call.copy(inputs = arguments, callerReferences = Nil, numCallerArguments = 0),
+        path :+ function.name)
+
+      // A named argument that names no parameter passes a caller reference.
+      val resolver = conf.resolver
+      val namedArguments = call.callerReferences.zip(callerArguments)
+      namedArguments.foreach { case (name, _) =>
+        if (!references.exists(resolver(_, name))) {
+          val parameterNames = function.inputParam.map(_.fieldNames.toSeq).getOrElse(Nil)
+          throw QueryCompilationErrors.unrecognizedParameterName(
+            function.name.toString, name, parameterNames ++ references)
+        }
+        if (namedArguments.count(argument => resolver(argument._1, name)) > 1) {
+          throw QueryCompilationErrors.doubleNamedArgumentReference(function.name.toString, name)
+        }
+      }
+      if (references.nonEmpty) {
+        context.rowModifyingStatement.foreach { statement =>
+          throw QueryCompilationErrors.sqlMacroInDmlError(macroName, statement)
+        }
+      }
+
+      // The caller references that the call passes come first, as the call wrote them.
+      val passedReferences = namedArguments.map { case (name, argument) =>
+        references.find(resolver(_, name)).get -> argument
+      }
+      val liftedReferences = references
+        .filterNot(reference => namedArguments.exists(argument => resolver(argument._1, reference)))
+        .map { reference =>
+          val callerReference = UnresolvedAttribute(Seq(reference))
+          OptionalReferences.markOptional(callerReference)
+          reference -> callerReference
+        }
+      val callerInputs = passedReferences ++ liftedReferences
+      call.copy(
+        inputs = arguments ++ callerInputs.map(_._2),
+        callerReferences = callerInputs.map(_._1),
+        callerReferencesLifted = true,
+        numCallerArguments = passedReferences.length)
+    }
+
+    /**
+     * Returns the caller references of the SQL macro that `call` calls with the arguments for its
+     * parameters, in the order in which the analysis of its body finds them. They are the
+     * unqualified optional references that match nothing in the body, so the body is analyzed
+     * once for them, in the context in which the analyzer later expands the call: which names
+     * the body resolves itself depends on the tables and macros that it finds on the SQL path of
+     * the calling query. The caller references of the macros that the body calls are a part of
+     * that body by then, so they are caller references of this macro as well.
+     */
+    def collectCallerReferences(function: SQLFunction): Seq[String] = {
+      // The analysis only needs the types of the parameters.
+      val arguments = function.inputParam.toSeq.flatMap(_.fields).map { parameter =>
+        Literal.create(null, parameter.dataType)
+      }
+      val call = SQLFunctionExpression(
+        function.name.unquotedString, function, arguments, Some(function.getScalarFuncReturnType))
+      collectCallerReferences(call, Seq(function.name))
+    }
+
+    private def collectCallerReferences(
+        call: SQLFunctionExpression,
+        path: Seq[FunctionIdentifier]): Seq[String] = {
+      val collected = mutable.LinkedHashMap.empty[String, String]
+      val plan = v1SessionCatalog.makeSQLFunctionPlan(call.name, call.function, call.inputs)
+      SQLFunctionContext.withSQLFunction {
+        val newConf = Analyzer.buildSQLFunctionConf(
+          function = call.function,
+          applySessionOverrides = true,
+          alwaysSetAnsiValue = false)
+        SQLConf.withExistingConf(newConf) {
+          val sqlMacroBody = SQLMacroBody(path, collectedCallerReferences = Some(collected))
+          AnalysisContext.withAnalysisContext(call.function, Some(sqlMacroBody)) {
+            executeSameContext(plan)
+          }
+        }
+      }
+      collected.values.toSeq
     }
 
     private def resolveHigherOrderFunction(u: UnresolvedFunction): Expression = withPosition(u) {
@@ -3059,7 +3273,8 @@ class Analyzer(
     private def resolve(f: SQLFunctionExpression): LogicalPlan = {
       // Validate the SQL function input.
       checkFunctionInput(f)
-      val plan = v1SessionCatalog.makeSQLFunctionPlan(f.name, f.function, f.inputs)
+      val plan = v1SessionCatalog.makeSQLFunctionPlan(
+        f.name, f.function, f.inputs, f.callerReferences)
       val resolved = SQLFunctionContext.withSQLFunction {
         // Resolve the SQL function plan using its context.
         val newConf = Analyzer.buildSQLFunctionConf(
@@ -3067,7 +3282,15 @@ class Analyzer(
           applySessionOverrides = true,
           alwaysSetAnsiValue = false)
         SQLConf.withExistingConf(newConf) {
-          AnalysisContext.withAnalysisContext(f.function) {
+          // The body of a SQL macro binds its caller references to the inputs that hold them.
+          val sqlMacroBody = Option.when(f.function.isMacro) {
+            SQLMacroBody(
+              path = AnalysisContext.get.sqlMacroBody.map(_.path).getOrElse(Nil) :+ f.function.name,
+              callerReferenceInputs = f.callerReferences.map { reference =>
+                SQLMacros.normalize(reference) -> SQLMacros.callerReferenceInputName(reference)
+              }.toMap)
+          }
+          AnalysisContext.withAnalysisContext(f.function, sqlMacroBody) {
             executeSameContext(plan)
           }
         }

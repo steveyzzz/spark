@@ -86,7 +86,8 @@ class VariableResolution(
    *   variable names that the view explicitly references and should have access to.
    * @param isOptionalReference Whether the name is an optional reference (`x?`), which resolves
    *   to no variable in the body of a persistent SQL function, see
-   *   `AnalysisContext.isPersistentSQLFunctionBody`.
+   *   `AnalysisContext.isPersistentSQLFunctionBody`, and, if it has no qualifier, in the body of a
+   *   SQL macro, see `SQLMacros`.
    *
    * @return Some(Expression) if a variable is successfully resolved, potentially wrapped in
    *   [[ExtractValue]] expressions for nested field access. None if no variable can be resolved
@@ -97,8 +98,13 @@ class VariableResolution(
       resolvingView: Boolean,
       referredTempVariableNames: Seq[Seq[String]],
       isOptionalReference: Boolean = false): Option[Expression] = {
+    val context = AnalysisContext.get
+    // In the body of a SQL macro, an unqualified optional reference that matches nothing in the
+    // body reads the query that calls the macro, where a column wins over a variable of the same
+    // name, as for a name written in that query. So the body does not resolve it to a variable.
+    val isCallerReference = context.sqlMacroBody.isDefined && nameParts.length == 1
     val canResolveToVariable =
-      !isOptionalReference || !AnalysisContext.get.isPersistentSQLFunctionBody
+      !isOptionalReference || !(context.isPersistentSQLFunctionBody || isCallerReference)
     var resolvedVariable: Option[Expression] = None
     // We only support temp variables for now, so the variable name can at most have 3 parts.
     var numInnerFields: Int = math.max(0, nameParts.length - 3)

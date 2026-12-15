@@ -124,6 +124,38 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
     )
   }
 
+  def sqlMacroDisabledError(macroName: Seq[String]): Throwable = {
+    new AnalysisException(
+      errorClass = "SQL_MACRO_NOT_SUPPORTED.DISABLED",
+      messageParameters = Map(
+        "macroName" -> toSQLId(macroName),
+        "config" -> toSQLConf(SQLConf.SQL_MACROS_ENABLED.key)))
+  }
+
+  def sqlMacroRequiresOptionalReferencesError(macroName: Seq[String]): Throwable = {
+    new AnalysisException(
+      errorClass = "SQL_MACRO_NOT_SUPPORTED.WITHOUT_OPTIONAL_REFERENCES",
+      messageParameters = Map(
+        "macroName" -> toSQLId(macroName),
+        "config" -> toSQLConf(SQLConf.OPTIONAL_REFERENCES_ENABLED.key)))
+  }
+
+  def sqlMacroInPersistentObjectError(macroName: Seq[String], objectType: String): Throwable = {
+    new AnalysisException(
+      errorClass = "SQL_MACRO_NOT_SUPPORTED.IN_PERSISTENT_OBJECT",
+      messageParameters = Map(
+        "macroName" -> toSQLId(macroName),
+        "objectType" -> objectType))
+  }
+
+  def sqlMacroInDmlError(macroName: Seq[String], statement: String): Throwable = {
+    new AnalysisException(
+      errorClass = "SQL_MACRO_NOT_SUPPORTED.IN_DML",
+      messageParameters = Map(
+        "macroName" -> toSQLId(macroName),
+        "statement" -> statement))
+  }
+
   def unrecognizedParameterName(
       routineName: String, argumentName: String, candidates: Seq[String]): Throwable = {
     import org.apache.spark.sql.catalyst.util.StringUtils.orderSuggestedIdentifiersBySimilarity

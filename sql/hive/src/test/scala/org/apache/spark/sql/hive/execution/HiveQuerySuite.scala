@@ -1580,17 +1580,20 @@ class HiveQuerySuite extends HiveComparisonTest with QueryTest with BeforeAndAft
       ExpectedContext(fragment = sql2, start = 0, stop = 70))
   }
 
-  test("create/drop macro commands are not supported") {
-    val sql1 = "CREATE TEMPORARY MACRO SIGMOID (x DOUBLE) 1.0 / (1.0 + EXP(-x))"
-    assertUnsupportedFeature(
-      sql(sql1),
-      "CREATE TEMPORARY MACRO",
-      ExpectedContext(fragment = sql1, start = 0, stop = 62))
-    val sql2 = "DROP TEMPORARY MACRO SIGMOID"
-    assertUnsupportedFeature(
-      sql(sql2),
-      "DROP TEMPORARY MACRO",
-      ExpectedContext(fragment = sql2, start = 0, stop = 27))
+  test("Hive macros are not supported") {
+    // CREATE MACRO and DROP MACRO are the statements of SQL macros, whose body follows RETURN.
+    checkError(
+      exception = intercept[ParseException] {
+        sql("CREATE TEMPORARY MACRO SIGMOID (x DOUBLE) 1.0 / (1.0 + EXP(-x))")
+      },
+      condition = "PARSE_SYNTAX_ERROR",
+      parameters = Map("error" -> "'1.0'", "hint" -> ""))
+    checkError(
+      exception = intercept[AnalysisException] {
+        sql("DROP TEMPORARY MACRO SIGMOID")
+      },
+      condition = "ROUTINE_NOT_FOUND",
+      parameters = Map("routineName" -> "`SIGMOID`"))
   }
 
   test("dynamic partitioning is allowed when hive.exec.dynamic.partition.mode is nonstrict") {

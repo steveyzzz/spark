@@ -24,17 +24,50 @@ import org.apache.spark.sql.types.DataType
 
 /**
  * Represent a SQL function expression resolved from the catalog SQL function builder.
+ *
+ * @param callerReferences For a call of a SQL macro, the names of the caller references of the
+ *                         macro that the last inputs hold, in the order of these inputs, see
+ *                         [[SQLMacros]]. The inputs before them are the arguments for the
+ *                         parameters of the macro.
+ * @param callerReferencesLifted Whether `callerReferences` are all the caller references of the
+ *                               macro, each with its input, or only the ones that the call passes
+ *                               by name, until `Analyzer.ResolveFunctions` adds the other ones.
+ * @param numCallerArguments The number of caller references that the call passes by name. They
+ *                           are the first ones of `callerReferences`; the analyzer adds the inputs
+ *                           of the other ones.
  */
 case class SQLFunctionExpression(
     name: String,
     function: SQLFunction,
     inputs: Seq[Expression],
-    returnType: Option[DataType]) extends Expression with Unevaluable {
+    returnType: Option[DataType],
+    callerReferences: Seq[String] = Nil,
+    callerReferencesLifted: Boolean = false,
+    numCallerArguments: Int = 0) extends Expression with Unevaluable {
   override def children: Seq[Expression] = inputs
   override def dataType: DataType = returnType.get
   override def nullable: Boolean = true
   override def prettyName: String = name
-  override def toString: String = s"$name(${children.mkString(", ")})"
+  override def toString: String = {
+    val (arguments, callerInputs) = inputs.splitAt(inputs.length - callerReferences.length)
+    val callerArguments = callerReferences.zip(callerInputs).map {
+      case (reference, input) => s"$reference => $input"
+    }
+    s"$name(${(arguments ++ callerArguments).mkString(", ")})"
+  }
+  // The call as it is written, which names its result column: without the inputs that the
+  // analyzer adds for the caller references of a SQL macro.
+  override def sql: String = {
+    if (callerReferences.isEmpty) {
+      super.sql
+    } else {
+      val (arguments, callerInputs) = inputs.splitAt(inputs.length - callerReferences.length)
+      val callerArguments = callerReferences.zip(callerInputs).take(numCallerArguments).map {
+        case (reference, input) => s"$reference => ${input.sql}"
+      }
+      s"$prettyName(${(arguments.map(_.sql) ++ callerArguments).mkString(", ")})"
+    }
+  }
   override protected def withNewChildrenInternal(
     newChildren: IndexedSeq[Expression]): SQLFunctionExpression = copy(inputs = newChildren)
   final override val nodePatterns: Seq[TreePattern] = Seq(SQL_FUNCTION_EXPRESSION)

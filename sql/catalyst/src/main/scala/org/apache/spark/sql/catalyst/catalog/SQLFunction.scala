@@ -48,6 +48,8 @@ import org.apache.spark.sql.types.{DataType, ExplicitUTF8BinaryStringType, Struc
  * @param properties additional properties to be serialized for the SQL function
  * @param owner owner of the function
  * @param createTimeMs function creation time in milliseconds
+ * @param isMacro whether the function is a SQL macro, whose body can read columns of the query
+ *                that calls it, see `SQLMacros`
  */
 case class SQLFunction(
     name: FunctionIdentifier,
@@ -62,7 +64,8 @@ case class SQLFunction(
     isTableFunc: Boolean,
     properties: Map[String, String],
     owner: Option[String] = None,
-    createTimeMs: Long = System.currentTimeMillis) extends UserDefinedFunction {
+    createTimeMs: Long = System.currentTimeMillis,
+    isMacro: Boolean = false) extends UserDefinedFunction {
 
   assert(exprText.nonEmpty || queryText.nonEmpty,
     "SQL function '" + name + "' is missing function body. " +
@@ -130,7 +133,7 @@ case class SQLFunction(
     val props = sqlFunctionToProps ++ functionMetadataToProps ++ properties
     CatalogFunction(
       identifier = name,
-      className = SQL_FUNCTION_PREFIX,
+      className = catalogClassName,
       resources = propertiesToFunctionResources(props, name))
   }
 
@@ -141,7 +144,7 @@ case class SQLFunction(
     val props = sqlFunctionToProps ++ functionMetadataToProps ++ properties
     val usage = mapper.writeValueAsString(props)
     new ExpressionInfo(
-      SQL_FUNCTION_PREFIX,
+      catalogClassName,
       name.database.orNull,
       name.funcName,
       usage,
@@ -185,6 +188,13 @@ case class SQLFunction(
     props.toMap
   }
 
+  /**
+   * The class name that marks the function in the catalog. A macro has its own, so that a Spark
+   * version without SQL macros fails to load it instead of calling it as a SQL function, which
+   * would turn the columns that the macro reads from the calling query into NULLs.
+   */
+  private def catalogClassName: String = if (isMacro) SQL_MACRO_CLASS_NAME else SQL_FUNCTION_PREFIX
+
   /** Frozen PATH string persisted when the function was created with SQL PATH enabled. */
   def functionStoredResolutionPath: Option[String] =
     properties.get(SQLFunction.FUNCTION_RESOLUTION_PATH)
@@ -194,6 +204,7 @@ object SQLFunction {
 
   val SCALAR = "SCALAR"
   val TABLE = "TABLE"
+  val MACRO = "MACRO"
 
   /**
    * Persisted frozen PATH for SQL function bodies when created with [[SQLConf.PATH_ENABLED]].
@@ -203,6 +214,7 @@ object SQLFunction {
   val FUNCTION_RESOLUTION_PATH: String = "function.resolutionPath"
 
   private val SQL_FUNCTION_PREFIX = "sqlFunction."
+  private val SQL_MACRO_CLASS_NAME = "sqlMacro."
 
   private val INPUT_PARAM: String = SQL_FUNCTION_PREFIX + "inputParam"
   private val RETURN_TYPE: String = SQL_FUNCTION_PREFIX + "returnType"
@@ -235,7 +247,7 @@ object SQLFunction {
       }
       val blob = parts.sortBy(_._1).map(_._2).mkString
       val props = mapper.readValue(blob, classOf[Map[String, String]])
-      fromProps(props, function.identifier, parser)
+      fromProps(props, function.identifier, parser, isSQLMacro(function.className))
     } catch {
       case e: Exception =>
         throw new AnalysisException(
@@ -253,7 +265,11 @@ object SQLFunction {
   def fromExpressionInfo(info: ExpressionInfo, parser: ParserInterface): SQLFunction = {
     try {
       val props = mapper.readValue(info.getUsage, classOf[Map[String, String]])
-      fromProps(props, FunctionIdentifier(info.getName, Option(info.getDb)), parser)
+      fromProps(
+        props,
+        FunctionIdentifier(info.getName, Option(info.getDb)),
+        parser,
+        isSQLMacro(info.getClassName))
     } catch {
       case e: Exception =>
         throw new AnalysisException(
@@ -277,7 +293,8 @@ object SQLFunction {
   private def fromProps(
       props: Map[String, String],
       identifier: FunctionIdentifier,
-      parser: ParserInterface): SQLFunction = {
+      parser: ParserInterface,
+      isMacro: Boolean): SQLFunction = {
     val isTableFunc = props(IS_TABLE_FUNC).toBoolean
     val collation = props.get(COLLATION)
     val returnType = parseReturnTypeText(props(RETURN_TYPE), isTableFunc, parser, collation)
@@ -294,7 +311,8 @@ object SQLFunction {
       isTableFunc = isTableFunc,
       properties = props.filterNot(_._1.startsWith(SQL_FUNCTION_PREFIX)),
       owner = props.get(OWNER),
-      createTimeMs = props.get(CREATE_TIME).map(_.toLong).getOrElse(System.currentTimeMillis))
+      createTimeMs = props.get(CREATE_TIME).map(_.toLong).getOrElse(System.currentTimeMillis),
+      isMacro = isMacro)
   }
 
   def parseDefault(text: String, parser: ParserInterface): Expression = {
@@ -356,7 +374,11 @@ object SQLFunction {
     }
   }
 
-  def isSQLFunction(className: String): Boolean = className == SQL_FUNCTION_PREFIX
+  /** Returns true for a SQL function, including a SQL macro. */
+  def isSQLFunction(className: String): Boolean =
+    className == SQL_FUNCTION_PREFIX || isSQLMacro(className)
+
+  def isSQLMacro(className: String): Boolean = className == SQL_MACRO_CLASS_NAME
 
   /**
    * Convert the current catalog and namespace to properties.

@@ -18,11 +18,12 @@
 package org.apache.spark.sql.execution.command
 
 import scala.collection.mutable.ArrayBuffer
+import scala.util.Try
 
 import org.apache.spark.sql.{Row, SparkSession}
 import org.apache.spark.sql.catalyst.FunctionIdentifier
-import org.apache.spark.sql.catalyst.analysis.FunctionRegistry
-import org.apache.spark.sql.catalyst.catalog.{CatalogFunction, FunctionResource, SQLFunction, SqlPathFormat}
+import org.apache.spark.sql.catalyst.analysis.{Analyzer, FunctionRegistry}
+import org.apache.spark.sql.catalyst.catalog.{CatalogFunction, FunctionResource, SessionCatalog, SQLFunction, SqlPathFormat}
 import org.apache.spark.sql.catalyst.expressions.{Attribute, ExpressionInfo}
 import org.apache.spark.sql.catalyst.parser.ParserInterface
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
@@ -135,14 +136,16 @@ case class DescribeFunctionCommand(
   private def describeSQLFunction(
       info: ExpressionInfo,
       qualifiedName: FunctionIdentifier,
-      parser: ParserInterface): Seq[Row] = {
+      parser: ParserInterface,
+      analyzer: Analyzer): Seq[Row] = {
     val buffer = new ArrayBuffer[(String, String)]
     val f = SQLFunction.fromExpressionInfo(info, parser)
     // Match the legacy DESCRIBE FUNCTION path's qualification depth so
     // `Function:` always renders the catalog-qualified 3-part name (when
     // applicable), regardless of whether the function is a SQL UDF.
     append(buffer, "Function:", qualifiedName.unquotedString)
-    append(buffer, "Type:", if (f.isTableFunc) SQLFunction.TABLE else SQLFunction.SCALAR)
+    val functionType = if (f.isTableFunc) SQLFunction.TABLE else SQLFunction.SCALAR
+    append(buffer, "Type:", if (f.isMacro) s"$functionType ${SQLFunction.MACRO}" else functionType)
     // Function input
     val input = f.inputParam
     if (input.nonEmpty) {
@@ -163,6 +166,15 @@ case class DescribeFunctionCommand(
       f.getScalarFuncReturnType match {
         case _: NullType =>
         case other => append(buffer, "Returns:", other.sql)
+      }
+    }
+    // The names that the body of a macro reads from the query that calls it are a part of its
+    // interface, like its parameters. They depend on what the body resolves on the current SQL
+    // path, so a body that cannot be analyzed in this session shows none.
+    if (f.isMacro) {
+      val callerReferences = Try(analyzer.sqlMacroCallerReferences(f)).getOrElse(Nil)
+      if (callerReferences.nonEmpty) {
+        append(buffer, "Caller References:", callerReferences.mkString(", "))
       }
     }
     if (isExtended) {
@@ -204,7 +216,11 @@ case class DescribeFunctionCommand(
       FunctionIdentifier(info.getName)
     }
     if (SQLFunction.isSQLFunction(info.getClassName)) {
-      describeSQLFunction(info, identifier, sparkSession.sessionState.sqlParser)
+      describeSQLFunction(
+        info,
+        identifier,
+        sparkSession.sessionState.sqlParser,
+        sparkSession.sessionState.analyzer)
     } else {
       val name = identifier.unquotedString
       val result = if (info.getClassName != null) {
@@ -232,11 +248,33 @@ case class DescribeFunctionCommand(
 case class DropFunctionCommand(
     identifier: FunctionIdentifier,
     ifExists: Boolean,
-    isTemp: Boolean)
+    isTemp: Boolean,
+    isMacro: Boolean = false)
   extends LeafRunnableCommand {
+
+  // The string of a command that is not about a macro stays as it was before macros.
+  override protected def stringArgs: Iterator[Any] =
+    if (isMacro) super.stringArgs else super.stringArgs.toSeq.init.iterator
+
+  /**
+   * DROP FUNCTION does not drop a SQL macro, and DROP MACRO only drops one, so that a statement
+   * does not drop an object of another kind than the one that it names.
+   */
+  private def checkObjectType(catalog: SessionCatalog): Unit = {
+    catalog.isSQLMacro(identifier, isTemp).filter(_ != isMacro).foreach { isSQLMacro =>
+      def kind(isMacro: Boolean): String = if (isMacro) "MACRO" else "FUNCTION"
+      throw QueryCompilationErrors.wrongCommandForObjectTypeError(
+        operation = s"DROP ${kind(isMacro)}",
+        requiredType = kind(isMacro),
+        objectName = QueryCompilationErrors.toSQLId(identifier.nameParts),
+        foundType = kind(isSQLMacro),
+        alternative = s"DROP ${kind(isSQLMacro)}")
+    }
+  }
 
   override def run(sparkSession: SparkSession): Seq[Row] = {
     val catalog = sparkSession.sessionState.catalog
+    checkObjectType(catalog)
     if (isTemp) {
       val funcName = if (identifier.database.isDefined) {
         val db = identifier.database.get

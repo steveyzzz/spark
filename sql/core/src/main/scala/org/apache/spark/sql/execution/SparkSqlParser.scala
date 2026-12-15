@@ -1109,6 +1109,115 @@ class SparkSqlAstBuilder extends AstBuilder {
     }
 
   /**
+   * Create a SQL macro: a SQL scalar function whose body can read columns of the query that calls
+   * it through optional references (`name?`), see `SQLMacros`.
+   *
+   * For example:
+   * {{{
+   *   CREATE [OR REPLACE] [TEMPORARY] MACRO [IF NOT EXISTS] [db_name.]macro_name
+   *   ([param_name param_type [DEFAULT default] [COMMENT param_comment], ...])
+   *   [RETURNS ret_type] [COMMENT macro_comment] RETURN {expression | query};
+   * }}}
+   */
+  override def visitCreateMacro(ctx: CreateMacroContext): LogicalPlan = withOrigin(ctx) {
+    assert(ctx.expression != null || ctx.query != null)
+
+    if (ctx.EXISTS != null && ctx.REPLACE != null) {
+      throw QueryParsingErrors.createFuncWithBothIfNotExistsAndReplaceError(ctx)
+    }
+
+    // As for a SQL function, reject invalid options and validate the data types eagerly, so that
+    // errors are reported with positions relative to the full SQL statement.
+    for {
+      parameters <- Option(ctx.parameters)
+      colDefinition <- parameters.colDefinition().asScala
+    } {
+      typedVisit[DataType](colDefinition.dataType())
+      for (option <- colDefinition.colDefinitionOption().asScala) {
+        if (option.generationExpression() != null) {
+          throw QueryParsingErrors.createFuncWithGeneratedColumnsError(ctx.parameters)
+        }
+        if (option.columnConstraintDefinition() != null) {
+          throw QueryParsingErrors.createFuncWithConstraintError(ctx.parameters)
+        }
+      }
+    }
+    Option(ctx.dataType).foreach(typedVisit[DataType])
+
+    val inputParamText = Option(ctx.parameters).map(source)
+    val returnTypeText = Option(ctx.dataType).map(source).getOrElse("")
+    val exprText = Option(ctx.expression()).map(source)
+    val queryText = Option(ctx.query()).map(source)
+    val comment = Option(ctx.commentSpec()).map(visitCommentSpec)
+
+    withIdentClause(ctx.identifierReference(), macroIdentifier => {
+      if (ctx.TEMPORARY == null) {
+        CreateUserDefinedFunction(
+          UnresolvedIdentifier(macroIdentifier),
+          inputParamText,
+          returnTypeText,
+          exprText,
+          queryText,
+          comment,
+          collation = None,
+          isDeterministic = None,
+          containsSQL = None,
+          language = LanguageSQL,
+          isTableFunc = false,
+          ignoreIfExists = ctx.EXISTS != null,
+          replace = ctx.REPLACE != null,
+          isMacro = true)
+      } else {
+        if (ctx.EXISTS != null) {
+          throw QueryParsingErrors.defineTempFuncWithIfNotExistsError(ctx)
+        }
+        CreateUserDefinedFunctionCommand(
+          FunctionIdentifier(extractTempFunctionName(macroIdentifier, ctx)),
+          inputParamText,
+          returnTypeText,
+          exprText,
+          queryText,
+          comment,
+          collation = None,
+          isDeterministic = None,
+          containsSQL = None,
+          language = LanguageSQL,
+          isTableFunc = false,
+          isTemp = true,
+          ignoreIfExists = false,
+          replace = ctx.REPLACE != null,
+          isMacro = true)
+      }
+    })
+  }
+
+  /**
+   * Create a DROP MACRO statement.
+   *
+   * For example:
+   * {{{
+   *   DROP [TEMPORARY] MACRO [IF EXISTS] macro_name;
+   * }}}
+   */
+  override def visitDropMacro(ctx: DropMacroContext): LogicalPlan = withOrigin(ctx) {
+    val identCtx = ctx.identifierReference()
+    if (ctx.TEMPORARY != null) {
+      withIdentClause(identCtx, macroName => {
+        DropFunctionCommand(
+          identifier = FunctionIdentifier(extractTempFunctionName(macroName, ctx, forDrop = true)),
+          ifExists = ctx.EXISTS != null,
+          isTemp = true,
+          isMacro = true)
+      })
+    } else {
+      DropFunction(
+        withIdentClause(identCtx, createUnresolvedIdentifier(identCtx, _)),
+        ctx.EXISTS != null,
+        isMacro = true)
+    }
+  }
+
+  /**
    * SQL function routine characteristics.
    * Currently only deterministic clause and comment clause are used.
    *

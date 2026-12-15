@@ -203,7 +203,7 @@ object ApplyDefaultCollation extends Rule[LogicalPlan] {
 
         case createUserDefinedFunction@CreateUserDefinedFunction(
         ResolvedIdentifier(catalog: SupportsNamespaces, identifier),
-        _, _, _, _, _, collation, _, _, _, _, _, _) if collation.isEmpty =>
+        _, _, _, _, _, collation, _, _, _, _, _, _, _) if collation.isEmpty =>
           val newCreateUserDefinedFunction =
             CurrentOrigin.withOrigin(createUserDefinedFunction.origin) {
               createUserDefinedFunction.copy(

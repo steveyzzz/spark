@@ -8297,6 +8297,34 @@
     ],
     "sqlState" : "42K0I"
   },
+  "SQL_MACRO_NOT_SUPPORTED" : {
+    "message" : [
+      "The SQL macro <macroName> is not supported here."
+    ],
+    "subClass" : {
+      "DISABLED" : {
+        "message" : [
+          "SQL macros are disabled. Set <config> to true to enable them."
+        ]
+      },
+      "IN_DML" : {
+        "message" : [
+          "It reads columns of the query that calls it, and a missing column must not change which rows <statement> modifies. Pass the columns to a SQL function as arguments instead."
+        ]
+      },
+      "IN_PERSISTENT_OBJECT" : {
+        "message" : [
+          "A persistent <objectType> cannot call a macro: a macro resolves in the context of the query that calls it, and the <objectType> resolves with what it stored when it was created."
+        ]
+      },
+      "WITHOUT_OPTIONAL_REFERENCES" : {
+        "message" : [
+          "A macro reads the query that calls it through optional references. Set <config> to true to enable them."
+        ]
+      }
+    },
+    "sqlState" : "0A000"
+  },
   "SQL_SCRIPT_IN_EXECUTE_IMMEDIATE" : {
     "message" : [
       "SQL Scripts in EXECUTE IMMEDIATE commands are not allowed. Please ensure that the SQL query provided (<sqlString>) is not SQL Script. Make sure the sql_string is a well-formed SQL statement and does not contain BEGIN and END."

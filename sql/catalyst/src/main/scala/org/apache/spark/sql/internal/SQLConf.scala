@@ -9717,6 +9717,24 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val SQL_MACROS_ENABLED =
+    buildConf("spark.sql.macros.enabled")
+      .internal()
+      .doc("When true, CREATE MACRO creates a SQL macro, and SQL macros can be called. A SQL " +
+        "macro is a SQL scalar function whose body can read columns of the query that calls " +
+        "it: an optional reference (`name?`) without a qualifier that matches neither a " +
+        "parameter nor a column of a query in the body resolves to the column `name` of the " +
+        "calling query, or to NULL if that query has none. A call can also pass such a " +
+        "reference as a named argument. A macro resolves the unqualified names of the tables " +
+        "and functions of its body on the SQL path of the calling query, not on a path that " +
+        "it stored when it was created. UPDATE, DELETE, and MERGE reject macros that read the " +
+        "calling query, and persistent views and SQL functions reject all macros. Macros need " +
+        s"${OPTIONAL_REFERENCES_ENABLED.key}.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
   val STABLE_DERIVED_COLUMN_ALIAS_ENABLED =
     buildConf("spark.sql.stableDerivedColumnAlias.enabled")
       .internal()

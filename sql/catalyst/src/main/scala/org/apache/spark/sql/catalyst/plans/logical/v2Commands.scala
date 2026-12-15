@@ -1823,7 +1823,8 @@ case class CreateFunction(
 }
 
 /**
- * The logical plan of the CREATE FUNCTION command for SQL Functions.
+ * The logical plan of the CREATE FUNCTION command for SQL Functions, and of CREATE MACRO if
+ * `isMacro` is set.
  */
 case class CreateUserDefinedFunction(
     child: LogicalPlan,
@@ -1838,19 +1839,29 @@ case class CreateUserDefinedFunction(
     language: RoutineLanguage,
     isTableFunc: Boolean,
     ignoreIfExists: Boolean,
-    replace: Boolean) extends UnaryCommand {
+    replace: Boolean,
+    isMacro: Boolean = false) extends UnaryCommand {
   override protected def withNewChildInternal(newChild: LogicalPlan): CreateUserDefinedFunction =
     copy(child = newChild)
+
+  // The string of a command that is not about a macro stays as it was before macros.
+  override protected def stringArgs: Iterator[Any] =
+    if (isMacro) super.stringArgs else super.stringArgs.toSeq.init.iterator
 }
 
 /**
- * The logical plan of the DROP FUNCTION command.
+ * The logical plan of the DROP FUNCTION command, and of DROP MACRO if `isMacro` is set.
  */
 case class DropFunction(
     child: LogicalPlan,
-    ifExists: Boolean) extends UnaryCommand {
+    ifExists: Boolean,
+    isMacro: Boolean = false) extends UnaryCommand {
   override protected def withNewChildInternal(newChild: LogicalPlan): DropFunction =
     copy(child = newChild)
+
+  // The string of a command that is not about a macro stays as it was before macros.
+  override protected def stringArgs: Iterator[Any] =
+    if (isMacro) super.stringArgs else super.stringArgs.toSeq.init.iterator
 }
 
 /**
