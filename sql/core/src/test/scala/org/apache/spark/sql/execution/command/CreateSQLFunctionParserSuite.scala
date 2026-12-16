@@ -21,8 +21,9 @@ import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.FunctionIdentifier
 import org.apache.spark.sql.catalyst.analysis.{AnalysisTest, UnresolvedIdentifier}
 import org.apache.spark.sql.catalyst.catalog.LanguageSQL
-import org.apache.spark.sql.catalyst.plans.logical.CreateUserDefinedFunction
+import org.apache.spark.sql.catalyst.plans.logical.{CreateUserDefinedFunction, DropFunction}
 import org.apache.spark.sql.execution.SparkSqlParser
+import org.apache.spark.sql.internal.SQLConf
 
 class CreateSQLFunctionParserSuite extends AnalysisTest {
   private lazy val parser = new SparkSqlParser()
@@ -49,7 +50,8 @@ class CreateSQLFunctionParserSuite extends AnalysisTest {
       containsSQL: Option[Boolean] = None,
       isTableFunc: Boolean = false,
       ignoreIfExists: Boolean = false,
-      replace: Boolean = false): CreateUserDefinedFunction = {
+      replace: Boolean = false,
+      isMacro: Boolean = false): CreateUserDefinedFunction = {
     // scalastyle:on argcount
     CreateUserDefinedFunction(
       UnresolvedIdentifier(nameParts),
@@ -64,7 +66,8 @@ class CreateSQLFunctionParserSuite extends AnalysisTest {
       language = LanguageSQL,
       isTableFunc = isTableFunc,
       ignoreIfExists = ignoreIfExists,
-      replace = replace)
+      replace = replace,
+      isMacro = isMacro)
   }
 
   // scalastyle:off argcount
@@ -79,7 +82,8 @@ class CreateSQLFunctionParserSuite extends AnalysisTest {
       containsSQL: Option[Boolean] = None,
       isTableFunc: Boolean = false,
       ignoreIfExists: Boolean = false,
-      replace: Boolean = false): CreateSQLFunctionCommand = {
+      replace: Boolean = false,
+      isMacro: Boolean = false): CreateSQLFunctionCommand = {
     // scalastyle:on argcount
     CreateSQLFunctionCommand(
       FunctionIdentifier(name),
@@ -94,7 +98,8 @@ class CreateSQLFunctionParserSuite extends AnalysisTest {
       isTableFunc = isTableFunc,
       isTemp = true,
       ignoreIfExists = ignoreIfExists,
-      replace = replace)
+      replace = replace,
+      isMacro = isMacro)
   }
 
   test("create temporary SQL functions") {
@@ -190,6 +195,64 @@ class CreateSQLFunctionParserSuite extends AnalysisTest {
 
     intercept("CREATE OR REPLACE FUNCTION IF NOT EXISTS a() RETURNS INT RETURN 1",
       "Cannot create a routine with both IF NOT EXISTS and REPLACE specified")
+  }
+
+  test("create and drop SQL macros") {
+    comparePlans(
+      parser.parsePlan("CREATE TEMPORARY MACRO a() RETURN 1"),
+      createSQLFunctionCommand("a", returnTypeText = "", exprText = Some("1"), isMacro = true))
+
+    comparePlans(
+      parser.parsePlan("CREATE OR REPLACE TEMPORARY MACRO a(x INT) RETURNS INT RETURN SELECT x"),
+      createSQLFunctionCommand("a", inputParamText = Some("x INT"), queryText = Some("SELECT x"),
+        replace = true, isMacro = true))
+
+    comparePlans(
+      parser.parsePlan(
+        """
+          |CREATE MACRO a.b.c(x INT DEFAULT 1 COMMENT 'x') RETURNS BOOLEAN
+          |COMMENT 'macro'
+          |RETURN x > 0
+          |""".stripMargin),
+      createSQLFunction(Seq("a", "b", "c"), inputParamText = Some("x INT DEFAULT 1 COMMENT 'x'"),
+        returnTypeText = "BOOLEAN", exprText = Some("x > 0"), comment = Some("macro"),
+        isMacro = true))
+
+    comparePlans(parser.parsePlan("CREATE MACRO IF NOT EXISTS a() RETURN 1"),
+      createSQLFunction(Seq("a"), returnTypeText = "", exprText = Some("1"),
+        ignoreIfExists = true, isMacro = true))
+
+    // The body reads the query that calls the macro through optional references.
+    withSQLConf(SQLConf.OPTIONAL_REFERENCES_ENABLED.key -> "true") {
+      comparePlans(
+        parser.parsePlan("CREATE MACRO a() RETURN coalesce(uri? = '/ping', false)"),
+        createSQLFunction(Seq("a"), returnTypeText = "",
+          exprText = Some("coalesce(uri? = '/ping', false)"), isMacro = true))
+    }
+
+    comparePlans(
+      parser.parsePlan("DROP TEMPORARY MACRO IF EXISTS a"),
+      DropFunctionCommand(FunctionIdentifier("a"), ifExists = true, isTemp = true, isMacro = true))
+    comparePlans(
+      parser.parsePlan("DROP MACRO IF EXISTS a.b.c"),
+      parser.parsePlan("DROP FUNCTION IF EXISTS a.b.c").asInstanceOf[DropFunction]
+        .copy(isMacro = true))
+
+    intercept("CREATE OR REPLACE MACRO IF NOT EXISTS a() RETURN 1",
+      "Cannot create a routine with both IF NOT EXISTS and REPLACE specified")
+    checkParseError(
+      "CREATE TEMPORARY MACRO IF NOT EXISTS a() RETURN 1",
+      errorClass = "INVALID_SQL_SYNTAX.CREATE_TEMP_FUNC_WITH_IF_NOT_EXISTS",
+      parameters = Map.empty,
+      queryContext = Array(
+        ExpectedContext("CREATE TEMPORARY MACRO IF NOT EXISTS a() RETURN 1", 0, 48)))
+
+    // A macro is a scalar function without the routine characteristics of a SQL function, and
+    // the syntax of Hive macros, which has no RETURN, is not supported.
+    intercept("CREATE MACRO a() RETURNS TABLE (x INT) RETURN SELECT 1", "Syntax error")
+    intercept("CREATE MACRO a() DETERMINISTIC RETURN 1", "Syntax error")
+    intercept("CREATE MACRO a() SQL SECURITY INVOKER RETURN 1", "Syntax error")
+    intercept("CREATE TEMPORARY MACRO a(x DOUBLE) 1.0 / (1.0 + exp(-x))", "Syntax error")
   }
 
   test("create SQL functions with unsupported routine characteristics") {

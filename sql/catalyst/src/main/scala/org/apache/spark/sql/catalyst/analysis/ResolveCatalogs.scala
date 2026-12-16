@@ -81,17 +81,17 @@ class ResolveCatalogs(val catalogManager: CatalogManager)
         "CREATE", nameParts.last)
 
     case CreateUserDefinedFunction(UnresolvedIdentifier(nameParts, _),
-        _, _, _, _, _, _, _, _, _, _, _, _)
+        _, _, _, _, _, _, _, _, _, _, _, _, _)
         if isSystemBuiltinName(nameParts) =>
       throw QueryCompilationErrors.operationNotAllowedOnBuiltinFunctionError(
         "CREATE", nameParts.last)
 
-    case DropFunction(UnresolvedIdentifier(nameParts, _), _)
+    case DropFunction(UnresolvedIdentifier(nameParts, _), _, _)
         if isSystemBuiltinName(nameParts) =>
       throw QueryCompilationErrors.operationNotAllowedOnBuiltinFunctionError(
         "DROP", nameParts.last)
 
-    case d @ DropFunction(u @ UnresolvedIdentifier(nameParts, _), _) =>
+    case d @ DropFunction(u @ UnresolvedIdentifier(nameParts, _), _, _) =>
       d.copy(child = resolveFunctionIdentifier(nameParts, u.origin))
 
     case RefreshFunction(UnresolvedIdentifier(nameParts, _))

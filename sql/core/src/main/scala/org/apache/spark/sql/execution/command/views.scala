@@ -26,7 +26,7 @@ import org.apache.spark.SparkException
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.{Row, SparkSession}
 import org.apache.spark.sql.catalyst.{CapturesConfig, SQLConfHelper, TableIdentifier}
-import org.apache.spark.sql.catalyst.analysis.{AnalysisContext, GlobalTempView, LocalTempView, ResolvedIdentifier, ResolvedPersistentView, SchemaEvolution, SchemaUnsupported, ViewSchemaMode, ViewType}
+import org.apache.spark.sql.catalyst.analysis.{AnalysisContext, GlobalTempView, LocalTempView, ResolvedIdentifier, ResolvedPersistentView, SchemaEvolution, SchemaUnsupported, SQLMacros, ViewSchemaMode, ViewType}
 import org.apache.spark.sql.catalyst.analysis.V2Reference
 import org.apache.spark.sql.catalyst.catalog.{CatalogStorageFormat, CatalogTable, CatalogTableType, TemporaryViewRelation}
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, SubqueryExpression, VariableReference}
@@ -707,6 +707,13 @@ object ViewHelper extends SQLConfHelper with Logging with CapturesConfig {
       tempVars.foreach { nameParts =>
         throw QueryCompilationErrors.notAllowedToCreatePermanentViewByReferencingTempVarError(
           viewNameParts, nameParts)
+      }
+      // A persistent view resolves its query with what it stored when it was created. A SQL macro
+      // resolves in the context of the query that calls it, so the view would change with the
+      // session that reads it.
+      SQLMacros.findMacroCall(child).foreach { function =>
+        throw QueryCompilationErrors.sqlMacroInPersistentObjectError(
+          function.name.nameParts, "VIEW")
       }
     }
   }

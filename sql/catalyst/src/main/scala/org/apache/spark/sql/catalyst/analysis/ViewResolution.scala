@@ -397,7 +397,7 @@ object ViewResolution {
       viewPlan: LogicalPlan,
       child: LogicalPlan,
       resolveChild: LogicalPlan => LogicalPlan): LogicalPlan = {
-    AnalysisContext.withAnalysisContext(desc) {
+    AnalysisContext.withAnalysisContext(desc, isPersistentView = !isTempView) {
       val nestedViewDepth = AnalysisContext.get.nestedViewDepth
       val maxNestedViewDepth = AnalysisContext.get.maxNestedViewDepth
       if (nestedViewDepth > maxNestedViewDepth) {

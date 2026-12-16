@@ -1863,10 +1863,46 @@ class SessionCatalog(
           messageParameters = Map(
             "funcName" -> function.name.unquotedString))
       }
-      val args = rearrangeArguments(function.inputParam, input, function.name.toString)
+      val (arguments, callerArguments) = splitCallerArguments(function, input)
+      val args = rearrangeArguments(function.inputParam, arguments, function.name.toString)
       val returnType = function.getScalarFuncReturnType
       SQLFunctionExpression(
-        function.name.unquotedString, function, args, Some(returnType))
+        function.name.unquotedString,
+        function,
+        args ++ callerArguments.map(_._2),
+        Some(returnType),
+        callerReferences = callerArguments.map(_._1),
+        numCallerArguments = callerArguments.length)
+    }
+  }
+
+  /**
+   * Splits the arguments of a call of `function` into the arguments for its parameters and, for a
+   * SQL macro, the named arguments that name no parameter, with their names. Such an argument can
+   * only name a caller reference of the macro, which `Analyzer.ResolveFunctions` checks, see
+   * `SQLMacros`.
+   */
+  private def splitCallerArguments(
+      function: SQLFunction,
+      input: Seq[Expression]): (Seq[Expression], Seq[(String, Expression)]) = {
+    if (!function.isMacro) {
+      (input, Nil)
+    } else {
+      val resolver = SQLConf.get.resolver
+      val parameterNames = function.inputParam.map(_.fieldNames.toSeq).getOrElse(Nil)
+      def isCallerArgument(argument: Expression): Boolean = argument match {
+        case NamedArgumentExpression(key, _) => !parameterNames.exists(resolver(_, key))
+        case _ => false
+      }
+      // As for the named arguments of the parameters, no positional argument follows them.
+      input.dropWhile(!isCallerArgument(_)).collectFirst {
+        case argument if !argument.isInstanceOf[NamedArgumentExpression] =>
+          val NamedArgumentExpression(key, _) = input.find(isCallerArgument).get
+          throw QueryCompilationErrors.unexpectedPositionalArgument(
+            function.name.toString, key)
+      }
+      val (callerArguments, arguments) = input.partition(isCallerArgument)
+      (arguments, callerArguments.map { case NamedArgumentExpression(key, value) => key -> value })
     }
   }
 
@@ -1911,7 +1947,8 @@ class SessionCatalog(
   def makeSQLFunctionPlan(
       name: String,
       function: SQLFunction,
-      input: Seq[Expression]): LogicalPlan = {
+      input: Seq[Expression],
+      callerReferences: Seq[String] = Nil): LogicalPlan = {
     assert(!function.isTableFunc,
       "Function '" + function.name + "' is a table function. " +
       "Use makeSQLTableFunctionPlan() instead of makeSQLFunctionPlan().")
@@ -1940,11 +1977,14 @@ class SessionCatalog(
         "Neither expression nor query could be extracted from function body. " +
         "exprText=" + function.exprText + ", queryText=" + function.queryText + ".")
 
+      // The last inputs of a call of a SQL macro hold the caller references of the macro.
+      val (arguments, callerInputs) = input.splitAt(input.size - callerReferences.size)
+
       // Check function arguments
       val paramSize = inputParam.map(_.size).getOrElse(0)
-      if (input.size > paramSize) {
+      if (arguments.size > paramSize) {
         throw QueryCompilationErrors.wrongNumArgsError(
-          name, paramSize.toString, input.size)
+          name, paramSize.toString, arguments.size)
       }
 
       // Check if any input contains a lambda variable
@@ -1967,31 +2007,45 @@ class SessionCatalog(
         // function name as a qualifier. E.G.:
         // `create function foo(a int) returns int return foo.a`
         val qualifier = Seq(funcName)
-        val paddedInput = padArgumentsWithDefaults(input, param, name, parser)
+        val paddedInput = padArgumentsWithDefaults(arguments, param, name, parser)
 
         val funcInputMetadata = new MetadataBuilder()
           .putBoolean(SessionCatalog.SQL_FUNCTION_PARAMETER_ALIAS_METADATA_KEY, true)
           .build()
         paddedInput.zip(param.fields).map {
           case (expr, param) =>
-            // Add outer references to all resolved attributes and outer references in the function
-            // input. Outer references also need to be wrapped because the function input may
-            // already contain outer references.
-            val outer = expr.transform {
-              case a: Attribute if a.resolved => OuterReference(a)
-              case o: OuterReference => OuterReference(o)
-            }
             // Mark the alias as function input so name resolution can give a parameterless
             // built-in function precedence over a same-named UDF parameter.
-            Alias(Cast(outer, param.dataType), param.name)(
+            Alias(Cast(toOuterReferences(expr), param.dataType), param.name)(
               qualifier = qualifier,
               explicitMetadata = Some(funcInputMetadata))
         }
       }.getOrElse(Nil)
 
+      // The inputs for the caller references of a SQL macro keep the type that they have in the
+      // calling query. Only the optional references of the body resolve to them, see `SQLMacros`.
+      val callerReferenceInputs = callerReferences.zip(callerInputs).map {
+        case (reference, expr) =>
+          Alias(toOuterReferences(expr), SQLMacros.callerReferenceInputName(reference))(
+            qualifier = Seq(funcName),
+            explicitMetadata = Some(SQLMacros.callerReferenceInputMetadata))
+      }
+
       val body = if (query.isDefined) ScalarSubquery(query.get) else expression.get
-      Project(Alias(Cast(body, returnType), funcName)() :: Nil, Project(inputs, OneRowRelation()))
+      Project(
+        Alias(Cast(body, returnType), funcName)() :: Nil,
+        Project(inputs ++ callerReferenceInputs, OneRowRelation()))
     }
+  }
+
+  /**
+   * Adds outer references to all resolved attributes and outer references in the function input
+   * `expr`. Outer references also need to be wrapped because the function input may already
+   * contain outer references.
+   */
+  private def toOuterReferences(expr: Expression): Expression = expr.transform {
+    case a: Attribute if a.resolved => OuterReference(a)
+    case o: OuterReference => OuterReference(o)
   }
 
   /**
@@ -2550,6 +2604,21 @@ class SessionCatalog(
     val db = qualifiedIdent.database.get
     val funcName = qualifiedIdent.funcName
     databaseExists(db) && externalCatalog.functionExists(db, funcName)
+  }
+
+  /**
+   * Returns whether the temporary function or the persistent function `name` is a SQL macro, or
+   * None if there is no such function.
+   */
+  def isSQLMacro(name: FunctionIdentifier, isTemp: Boolean): Option[Boolean] = {
+    if (isTemp) {
+      functionRegistry.lookupFunction(tempFunctionIdentifier(name.funcName))
+        .map(info => SQLFunction.isSQLMacro(info.getClassName))
+    } else if (isPersistentFunction(name)) {
+      Some(SQLFunction.isSQLMacro(getFunctionMetadata(name).className))
+    } else {
+      None
+    }
   }
 
   /**

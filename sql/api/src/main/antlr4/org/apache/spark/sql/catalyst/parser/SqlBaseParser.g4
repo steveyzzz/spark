@@ -585,6 +585,12 @@ statement
         routineCharacteristics
         RETURN (query | expression)                                    #createUserDefinedFunction
     | DROP TEMPORARY? FUNCTION (IF EXISTS)? identifierReference        #dropFunction
+    | CREATE (OR REPLACE)? TEMPORARY? MACRO (IF errorCapturingNot EXISTS)?
+        identifierReference LEFT_PAREN parameters=colDefinitionList? RIGHT_PAREN
+        (RETURNS dataType)?
+        commentSpec?
+        RETURN (query | expression)                                    #createMacro
+    | DROP TEMPORARY? MACRO (IF EXISTS)? identifierReference           #dropMacro
     | DECLARE (OR REPLACE)? variable?
         identifierReferences+=identifierReference
         (COMMA identifierReferences+=identifierReference)*
@@ -747,8 +753,6 @@ unsupportedHiveNativeCommands
     | kw1=LOCK kw2=DATABASE
     | kw1=UNLOCK kw2=TABLE
     | kw1=UNLOCK kw2=DATABASE
-    | kw1=CREATE kw2=TEMPORARY kw3=MACRO
-    | kw1=DROP kw2=TEMPORARY kw3=MACRO
     | kw1=ALTER kw2=TABLE tableIdentifier kw3=NOT kw4=CLUSTERED
     | kw1=ALTER kw2=TABLE tableIdentifier kw3=CLUSTERED kw4=BY
     | kw1=ALTER kw2=TABLE tableIdentifier kw3=NOT kw4=SORTED

@@ -149,7 +149,8 @@ class ViewResolver(
    */
   private def withViewResolutionContext(unresolvedView: View)(
       body: => LogicalPlan): (LogicalPlan, ViewResolutionContext) = {
-    AnalysisContext.withAnalysisContext(unresolvedView.desc) {
+    AnalysisContext.withAnalysisContext(
+        unresolvedView.desc, isPersistentView = !unresolvedView.isTempView) {
       val prevContext = if (viewResolutionContextStack.isEmpty()) {
         ViewResolutionContext(
           nestedViewDepth = 0,

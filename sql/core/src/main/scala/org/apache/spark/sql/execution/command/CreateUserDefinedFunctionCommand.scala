@@ -53,7 +53,8 @@ object CreateUserDefinedFunctionCommand {
       isTableFunc: Boolean,
       isTemp: Boolean,
       ignoreIfExists: Boolean,
-      replace: Boolean
+      replace: Boolean,
+      isMacro: Boolean = false
   ): CreateUserDefinedFunctionCommand = {
     // scalastyle:on argcount
 
@@ -74,7 +75,8 @@ object CreateUserDefinedFunctionCommand {
           isTableFunc,
           isTemp,
           ignoreIfExists,
-          replace)
+          replace,
+          isMacro)
 
       case other =>
         throw UserDefinedFunctionErrors.unsupportedUserDefinedFunction(other)

@@ -68,6 +68,9 @@ import org.apache.spark.sql.catalyst.trees.TreePattern.{PARAMETERIZED_QUERY, PLA
  * plan cache: its decisions are nodes of the plan that it returns. It does nothing while optional
  * references are disabled; the body of a view or SQL function is analyzed with the configuration
  * that it captured.
+ *
+ * In the body of a SQL macro, an unqualified reference that would be NULL is a caller reference of
+ * the macro instead, see [[SQLMacros]].
  */
 class ResolveOptionalReferences(
     resolveAgain: LogicalPlan => LogicalPlan,
@@ -174,11 +177,14 @@ class ResolveOptionalReferences(
             includeScopeLabels = variableResolution.canResolveScopeLabels)
         ) =>
       CurrentOrigin.withOrigin(unresolvedAttribute.origin) {
-        val nullReference = OptionalReferences.nullReference()
+        // In the body of a SQL macro, a reference that matches nothing in the body is a caller
+        // reference: it reads the query that calls the macro, through an input of the call.
+        val replacement = SQLMacros.resolveCallerReference(unresolvedAttribute)
+          .getOrElse(OptionalReferences.nullReference())
         if (isTopLevel) {
-          OptionalReferences.implicitAlias(nullReference, unresolvedAttribute.nameParts.last)
+          OptionalReferences.implicitAlias(replacement, unresolvedAttribute.nameParts.last)
         } else {
-          nullReference
+          replacement
         }
       }
     case unresolvedAlias @ UnresolvedAlias(
